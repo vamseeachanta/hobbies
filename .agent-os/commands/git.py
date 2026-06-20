@@ -34,7 +34,12 @@ class UnifiedGitCommand:
     """Unified handler for all git operations."""
     
     def __init__(self):
-        self.base_path = Path("/mnt/github/github")
+        self.base_path = Path(
+            os.environ.get(
+                "WORKSPACE_HUB_ROOT",
+                str(Path(__file__).resolve().parents[2]),
+            )
+        )
         self.current_repo = self._get_current_repo()
         self.all_repos = self._get_all_repos()
         
@@ -74,36 +79,37 @@ class UnifiedGitCommand:
         repo_path = self.base_path / repo
         
         try:
-            os.chdir(repo_path)
-            
+            # Pass cwd= per subprocess instead of os.chdir(), which mutates
+            # the process-wide CWD shared by every thread in the pool.
+
             # Get current branch
             branch = subprocess.run(
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip()
-            
+
             # Get status
             status = subprocess.run(
                 ["git", "status", "--porcelain"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout
-            
+
             # Check if up to date with remote
-            subprocess.run(["git", "fetch"], capture_output=True)
+            subprocess.run(["git", "fetch"], capture_output=True, cwd=repo_path)
             behind = subprocess.run(
                 ["git", "rev-list", f"HEAD..origin/{branch}", "--count"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip()
-            
+
             ahead = subprocess.run(
                 ["git", "rev-list", f"origin/{branch}..HEAD", "--count"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip()
-            
+
             # Get stash count
             stash_list = subprocess.run(
                 ["git", "stash", "list"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout
             stash_count = len(stash_list.strip().split('\n')) if stash_list.strip() else 0
             
@@ -204,23 +210,23 @@ class UnifiedGitCommand:
         repo_path = self.base_path / repo
         
         try:
-            os.chdir(repo_path)
-            
+            # Pass cwd= per subprocess instead of os.chdir() (thread-unsafe).
+
             # Fetch latest
             print(f"📡 Fetching {repo}...")
-            subprocess.run(["git", "fetch", "--all"], check=True)
-            
+            subprocess.run(["git", "fetch", "--all"], check=True, cwd=repo_path)
+
             # Get current branch
             branch = subprocess.run(
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip()
-            
+
             # Pull latest changes
             print(f"⬇️  Pulling latest changes for {repo}...")
             result = subprocess.run(
                 ["git", "pull", "origin", branch],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             )
             
             if "Already up to date" in result.stdout:
@@ -276,45 +282,45 @@ class UnifiedGitCommand:
         repo_path = self.base_path / repo
         
         try:
-            os.chdir(repo_path)
-            
+            # Pass cwd= per subprocess instead of os.chdir() (thread-unsafe).
+
             # Get current branch
             current = subprocess.run(
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip()
-            
+
             # Determine trunk branch (main or master)
             branches = subprocess.run(
                 ["git", "branch", "-r"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout
-            
+
             trunk = "main" if "origin/main" in branches else "master"
-            
+
             if current != trunk:
                 print(f"⚠️  {repo}: Switching from {current} to {trunk}")
-                
+
                 # Stash changes if any
                 status = subprocess.run(
                     ["git", "status", "--porcelain"],
-                    capture_output=True, text=True
+                    capture_output=True, text=True, cwd=repo_path
                 ).stdout
-                
+
                 if status:
                     print(f"   Stashing changes in {repo}...")
-                    subprocess.run(["git", "stash"], check=True)
-                
+                    subprocess.run(["git", "stash"], check=True, cwd=repo_path)
+
                 # Switch to trunk
-                subprocess.run(["git", "checkout", trunk], check=True)
-                
+                subprocess.run(["git", "checkout", trunk], check=True, cwd=repo_path)
+
                 # Pull latest
-                subprocess.run(["git", "pull", "origin", trunk], check=True)
-                
+                subprocess.run(["git", "pull", "origin", trunk], check=True, cwd=repo_path)
+
                 print(f"✅ {repo}: Now on {trunk} branch")
             else:
                 print(f"✅ {repo}: Already on {trunk} branch")
-            
+
             # Clean up old branches
             self._clean_branches(repo)
             
@@ -326,13 +332,14 @@ class UnifiedGitCommand:
     
     def _clean_branches(self, repo: str):
         """Clean up stale branches."""
+        repo_path = self.base_path / repo
         try:
             # Get all local branches
             branches = subprocess.run(
                 ["git", "branch"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip().split('\n')
-            
+
             # Clean up merged branches
             for branch in branches:
                 branch = branch.strip().replace('* ', '')
@@ -340,13 +347,13 @@ class UnifiedGitCommand:
                     try:
                         subprocess.run(
                             ["git", "branch", "-d", branch],
-                            capture_output=True, check=True
+                            capture_output=True, check=True, cwd=repo_path
                         )
                         print(f"   Deleted merged branch: {branch}")
-                    except:
+                    except subprocess.CalledProcessError:
                         pass  # Branch not fully merged, skip
-                        
-        except Exception:
+
+        except OSError:
             pass
     
     def commit(self, message: str, push: bool = True) -> Dict:
@@ -357,36 +364,45 @@ class UnifiedGitCommand:
         
         try:
             repo_path = self.base_path / self.current_repo
-            os.chdir(repo_path)
-            
+            # Pass cwd= per subprocess instead of os.chdir() (thread-unsafe).
+
             # Check for changes
             status = subprocess.run(
                 ["git", "status", "--porcelain"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout
-            
+
             if not status:
                 print("✅ No changes to commit")
                 return {'status': 'no_changes'}
-            
-            # Add all changes
+
+            # Stage only the paths git reports as changed instead of a blanket
+            # `git add -A`, so unrelated/untracked files are not swept in.
             print("📝 Adding changes...")
-            subprocess.run(["git", "add", "-A"], check=True)
-            
+            paths = []
+            for line in status.splitlines():
+                entry = line[3:] if len(line) > 3 else line.strip()
+                if " -> " in entry:
+                    entry = entry.split(" -> ", 1)[1]
+                entry = entry.strip().strip('"')
+                if entry:
+                    paths.append(entry)
+            subprocess.run(["git", "add", "--", *paths], check=True, cwd=repo_path)
+
             # Commit
             print(f"💾 Committing: {message}")
-            subprocess.run(["git", "commit", "-m", message], check=True)
-            
+            subprocess.run(["git", "commit", "-m", message], check=True, cwd=repo_path)
+
             if push:
                 # Get current branch
                 branch = subprocess.run(
                     ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                    capture_output=True, text=True
+                    capture_output=True, text=True, cwd=repo_path
                 ).stdout.strip()
-                
+
                 # Push
                 print(f"⬆️  Pushing to origin/{branch}...")
-                subprocess.run(["git", "push", "origin", branch], check=True)
+                subprocess.run(["git", "push", "origin", branch], check=True, cwd=repo_path)
                 
                 print(f"✅ Changes committed and pushed successfully")
             else:
@@ -422,33 +438,33 @@ class UnifiedGitCommand:
         repo_path = self.base_path / repo
         
         try:
-            os.chdir(repo_path)
-            
+            # Pass cwd= per subprocess instead of os.chdir() (thread-unsafe).
+
             cleaned = []
-            
+
             # Clean merged branches
             branches = subprocess.run(
                 ["git", "branch", "--merged"],
-                capture_output=True, text=True
+                capture_output=True, text=True, cwd=repo_path
             ).stdout.strip().split('\n')
-            
+
             for branch in branches:
                 branch = branch.strip().replace('* ', '')
                 if branch not in ['main', 'master']:
                     try:
                         subprocess.run(
                             ["git", "branch", "-d", branch],
-                            check=True, capture_output=True
+                            check=True, capture_output=True, cwd=repo_path
                         )
                         cleaned.append(f"branch: {branch}")
-                    except:
+                    except subprocess.CalledProcessError:
                         pass
-            
+
             # Clean remote tracking branches
-            subprocess.run(["git", "remote", "prune", "origin"], check=True)
-            
+            subprocess.run(["git", "remote", "prune", "origin"], check=True, cwd=repo_path)
+
             # Clean up git objects
-            subprocess.run(["git", "gc", "--auto"], check=True)
+            subprocess.run(["git", "gc", "--auto"], check=True, cwd=repo_path)
             
             if cleaned:
                 print(f"✅ {repo}: Cleaned {len(cleaned)} items")

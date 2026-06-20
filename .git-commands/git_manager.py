@@ -22,7 +22,12 @@ DEFAULT_PR_TITLE = "Auto-sync: Standardization and updates"
 class GitManager:
     """Manages Git operations across all repositories"""
     
-    def __init__(self, base_path: str = "/mnt/github/github"):
+    def __init__(self, base_path: str = None):
+        if base_path is None:
+            base_path = os.environ.get(
+                "WORKSPACE_HUB_ROOT",
+                str(Path(__file__).resolve().parents[2]),
+            )
         self.base_path = Path(base_path)
         self.repos = self.get_all_repos()
         self.results = {}
@@ -41,12 +46,22 @@ class GitManager:
         ]
         return [r for r in repos if (self.base_path / r).exists()]
     
-    def run_command(self, cmd: str, repo_path: Path) -> Tuple[bool, str]:
-        """Run a shell command in the given repository"""
+    def run_command(self, cmd: List[str], repo_path: Path) -> Tuple[bool, str]:
+        """Run a command (argv list) in the given repository.
+
+        Commands are run WITHOUT a shell, so caller-supplied content
+        (commit messages, branch names, PR titles) cannot be interpreted
+        by a shell and command injection is not possible.
+        """
+        if isinstance(cmd, str):
+            # Defensive: callers must pass argv lists. Splitting here keeps
+            # legacy string callers working without re-enabling shell=True.
+            import shlex
+            cmd = shlex.split(cmd)
         try:
             result = subprocess.run(
                 cmd,
-                shell=True,
+                shell=False,
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
@@ -61,10 +76,10 @@ class GitManager:
     def get_default_branch(self, repo_path: Path) -> str:
         """Determine if repo uses main or master"""
         success, output = self.run_command(
-            "git branch -r | grep -E 'origin/(main|master)' | head -1",
+            ["git", "branch", "-r"],
             repo_path
         )
-        if success and "main" in output:
+        if success and "origin/main" in output:
             return "main"
         return "master"
     
@@ -77,35 +92,44 @@ class GitManager:
         result = {"repo": repo, "status": "processing"}
         
         # Check for changes
-        success, output = self.run_command("git status --porcelain", repo_path)
+        success, output = self.run_command(["git", "status", "--porcelain"], repo_path)
         if not success:
             result["status"] = "error"
             result["message"] = "Failed to check status"
             return result
-        
+
         if not output.strip():
             result["status"] = "no_changes"
             result["message"] = "No changes to commit"
             return result
-        
-        # Add all changes
-        success, output = self.run_command("git add -A", repo_path)
+
+        # Stage only the paths reported by `git status --porcelain`, never a
+        # blanket `git add -A`. This avoids sweeping unrelated/untracked files
+        # (e.g. .env, build artifacts, parallel-agent work) into the commit.
+        paths = []
+        for line in output.splitlines():
+            # porcelain format: XY <path>  (rename shows "orig -> new")
+            entry = line[3:] if len(line) > 3 else line.strip()
+            if " -> " in entry:
+                entry = entry.split(" -> ", 1)[1]
+            entry = entry.strip().strip('"')
+            if entry:
+                paths.append(entry)
+        success, output = self.run_command(["git", "add", "--", *paths], repo_path)
         if not success:
             result["status"] = "error"
             result["message"] = f"Failed to add files: {output}"
             return result
-        
-        # Commit with message
+
+        # Commit with message (argv list -> no shell -> message cannot inject)
         commit_msg = message or f"{DEFAULT_COMMIT_MESSAGE}\n\n🤖 Generated with Claude Code\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
-        commit_cmd = f'git commit -m "{commit_msg}"'
-        success, output = self.run_command(commit_cmd, repo_path)
-        
+        success, output = self.run_command(["git", "commit", "-m", commit_msg], repo_path)
+
         if success:
             result["status"] = "committed"
             result["message"] = "Changes committed successfully"
             # Extract commit hash
-            hash_cmd = "git rev-parse HEAD"
-            _, commit_hash = self.run_command(hash_cmd, repo_path)
+            _, commit_hash = self.run_command(["git", "rev-parse", "HEAD"], repo_path)
             result["commit"] = commit_hash.strip()[:7]
         else:
             result["status"] = "error"
@@ -120,7 +144,7 @@ class GitManager:
         
         # Get current branch
         success, current_branch = self.run_command(
-            "git branch --show-current", repo_path
+            ["git", "branch", "--show-current"], repo_path
         )
         if not success:
             result["status"] = "error"
@@ -135,7 +159,7 @@ class GitManager:
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             new_branch = f"auto-sync-{timestamp}"
             success, output = self.run_command(
-                f"git checkout -b {new_branch}", repo_path
+                ["git", "checkout", "-b", new_branch], repo_path
             )
             if not success:
                 result["status"] = "error"
@@ -145,7 +169,7 @@ class GitManager:
         
         # Push current branch
         success, output = self.run_command(
-            f"git push -u origin {current_branch}", repo_path
+            ["git", "push", "-u", "origin", current_branch], repo_path
         )
         if not success:
             result["status"] = "error"
@@ -168,8 +192,11 @@ Automated synchronization and standardization of repository.
 ---
 *Generated with Claude Code*"""
         
-        pr_cmd = f'''gh pr create --title "{pr_title}" --body "{pr_body}" --base {default_branch}'''
-        success, output = self.run_command(pr_cmd, repo_path)
+        success, output = self.run_command(
+            ["gh", "pr", "create", "--title", pr_title,
+             "--body", pr_body, "--base", default_branch],
+            repo_path
+        )
         
         if success:
             result["status"] = "pr_created"
@@ -191,11 +218,11 @@ Automated synchronization and standardization of repository.
         result = {"repo": repo, "status": "processing"}
         
         if pr_number:
-            merge_cmd = f"gh pr merge {pr_number} --merge --delete-branch"
+            merge_cmd = ["gh", "pr", "merge", str(pr_number), "--merge", "--delete-branch"]
         else:
             # Merge current branch's PR
-            merge_cmd = "gh pr merge --merge --delete-branch"
-        
+            merge_cmd = ["gh", "pr", "merge", "--merge", "--delete-branch"]
+
         success, output = self.run_command(merge_cmd, repo_path)
         
         if success:
@@ -220,24 +247,24 @@ Automated synchronization and standardization of repository.
         default_branch = self.get_default_branch(repo_path)
         
         # Fetch latest
-        success, output = self.run_command("git fetch --all --prune", repo_path)
+        success, output = self.run_command(["git", "fetch", "--all", "--prune"], repo_path)
         if not success:
             result["status"] = "error"
             result["message"] = f"Fetch failed: {output}"
             return result
-        
+
         # Checkout default branch
         success, output = self.run_command(
-            f"git checkout {default_branch}", repo_path
+            ["git", "checkout", default_branch], repo_path
         )
         if not success:
             result["status"] = "error"
             result["message"] = f"Checkout failed: {output}"
             return result
-        
+
         # Pull latest changes
         success, output = self.run_command(
-            f"git pull origin {default_branch}", repo_path
+            ["git", "pull", "origin", default_branch], repo_path
         )
         if success:
             result["status"] = "synced"
@@ -262,34 +289,41 @@ Automated synchronization and standardization of repository.
         default_branch = self.get_default_branch(repo_path)
         
         # Checkout default branch first
-        self.run_command(f"git checkout {default_branch}", repo_path)
-        
-        # Delete merged local branches
-        cmd = f"git branch --merged | grep -v '{default_branch}' | grep -v '\\*'"
-        success, branches = self.run_command(cmd, repo_path)
-        
+        self.run_command(["git", "checkout", default_branch], repo_path)
+
+        # Delete merged local branches. List via git, then filter in Python
+        # (no shell pipeline) so branch names are never interpolated into a
+        # shell command and cannot trigger injection.
+        success, branches = self.run_command(["git", "branch", "--merged"], repo_path)
+
         if success and branches.strip():
-            for branch in branches.strip().split('\n'):
-                branch = branch.strip()
-                if branch:
-                    del_success, _ = self.run_command(
-                        f"git branch -d {branch}", repo_path
-                    )
-                    if del_success:
-                        result["deleted_branches"].append(branch)
-        
+            for raw in branches.strip().split('\n'):
+                branch = raw.replace('*', '').strip()
+                if not branch or branch == default_branch:
+                    continue
+                del_success, _ = self.run_command(
+                    ["git", "branch", "-d", branch], repo_path
+                )
+                if del_success:
+                    result["deleted_branches"].append(branch)
+
         # Prune remote tracking branches
-        self.run_command("git remote prune origin", repo_path)
-        
+        self.run_command(["git", "remote", "prune", "origin"], repo_path)
+
         # Delete remote branches that have been merged
-        cmd = "gh pr list --state merged --json headRefName --jq '.[].headRefName'"
-        success, merged_branches = self.run_command(cmd, repo_path)
-        
+        success, merged_branches = self.run_command(
+            ["gh", "pr", "list", "--state", "merged",
+             "--json", "headRefName", "--jq", ".[].headRefName"],
+            repo_path
+        )
+
         if success and merged_branches.strip():
             for branch in merged_branches.strip().split('\n'):
+                branch = branch.strip()
                 if branch and branch != default_branch:
-                    del_cmd = f"git push origin --delete {branch} 2>/dev/null"
-                    del_success, _ = self.run_command(del_cmd, repo_path)
+                    del_success, _ = self.run_command(
+                        ["git", "push", "origin", "--delete", branch], repo_path
+                    )
                     if del_success:
                         result["deleted_branches"].append(f"origin/{branch}")
         
@@ -498,19 +532,19 @@ class SlashCommands:
             
             # Get current branch
             success, branch = self.manager.run_command(
-                "git branch --show-current", repo_path
+                ["git", "branch", "--show-current"], repo_path
             )
             branch = branch.strip() if success else "unknown"
-            
+
             # Check for uncommitted changes
             success, status = self.manager.run_command(
-                "git status --porcelain", repo_path
+                ["git", "status", "--porcelain"], repo_path
             )
             has_changes = bool(status.strip()) if success else False
-            
+
             # Check if ahead/behind
             success, ahead_behind = self.manager.run_command(
-                "git rev-list --left-right --count @{u}...HEAD 2>/dev/null", 
+                ["git", "rev-list", "--left-right", "--count", "@{u}...HEAD"],
                 repo_path
             )
             

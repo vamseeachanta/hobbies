@@ -16,11 +16,19 @@ class LocalGitCommands:
         self.repo_path = Path.cwd()
         self.repo_name = self.repo_path.name
     
-    def run_command(self, cmd: str) -> tuple:
-        """Run a shell command"""
+    def run_command(self, cmd) -> tuple:
+        """Run a command (argv list) without a shell.
+
+        Running without a shell means caller-supplied content (commit
+        messages, branch names, PR titles) cannot be interpreted by a
+        shell, so command injection is not possible.
+        """
+        if isinstance(cmd, str):
+            import shlex
+            cmd = shlex.split(cmd)
         try:
             result = subprocess.run(
-                cmd, shell=True, capture_output=True, 
+                cmd, shell=False, capture_output=True,
                 text=True, timeout=30
             )
             return result.returncode == 0, result.stdout + result.stderr
@@ -32,8 +40,8 @@ class LocalGitCommands:
         print(f"🔄 Syncing {self.repo_name}...")
         
         cmds = [
-            ("Fetching", "git fetch --all --prune"),
-            ("Pulling", "git pull"),
+            ("Fetching", ["git", "fetch", "--all", "--prune"]),
+            ("Pulling", ["git", "pull"]),
         ]
         
         for desc, cmd in cmds:
@@ -51,18 +59,26 @@ class LocalGitCommands:
         print(f"📝 Committing changes in {self.repo_name}...")
         
         # Check for changes
-        success, output = self.run_command("git status --porcelain")
+        success, output = self.run_command(["git", "status", "--porcelain"])
         if not output.strip():
             print("  ℹ️ No changes to commit")
             return True
-        
-        # Add all changes
-        self.run_command("git add -A")
-        
-        # Commit
+
+        # Stage only the paths git reports as changed instead of a blanket
+        # `git add -A`, so unrelated/untracked files are not swept in.
+        paths = []
+        for line in output.splitlines():
+            entry = line[3:] if len(line) > 3 else line.strip()
+            if " -> " in entry:
+                entry = entry.split(" -> ", 1)[1]
+            entry = entry.strip().strip('"')
+            if entry:
+                paths.append(entry)
+        self.run_command(["git", "add", "--", *paths])
+
+        # Commit (argv list -> no shell -> message cannot inject)
         msg = message or f"feat: Update {self.repo_name}\n\n🤖 Generated with Claude Code"
-        cmd = f'git commit -m "{msg}"'
-        success, output = self.run_command(cmd)
+        success, output = self.run_command(["git", "commit", "-m", msg])
         
         if success:
             print(f"✅ Changes committed successfully!")
@@ -75,12 +91,12 @@ class LocalGitCommands:
         """/git-push - Push changes to remote"""
         print(f"⬆️ Pushing {self.repo_name}...")
         
-        success, output = self.run_command("git push")
+        success, output = self.run_command(["git", "push"])
         if success:
             print("✅ Pushed successfully!")
         else:
             # Try push with upstream
-            success, output = self.run_command("git push -u origin HEAD")
+            success, output = self.run_command(["git", "push", "-u", "origin", "HEAD"])
             if success:
                 print("✅ Pushed successfully (set upstream)!")
             else:
@@ -92,15 +108,19 @@ class LocalGitCommands:
         """/git-pr - Create a pull request"""
         print(f"🔀 Creating pull request for {self.repo_name}...")
         
-        # Push first
-        self.git_push()
-        
-        # Create PR
+        # Push first; abort PR creation if the push failed so we never open a
+        # PR against a stale/wrong head.
+        if not self.git_push():
+            print("❌ Push failed; aborting PR creation")
+            return False
+
+        # Create PR (argv list -> no shell -> title/body cannot inject)
         pr_title = title or f"Update {self.repo_name}"
         pr_body = "Automated update\n\n🤖 Generated with Claude Code"
-        
-        cmd = f'''gh pr create --title "{pr_title}" --body "{pr_body}"'''
-        success, output = self.run_command(cmd)
+
+        success, output = self.run_command(
+            ["gh", "pr", "create", "--title", pr_title, "--body", pr_body]
+        )
         
         if success:
             print(f"✅ PR created: {output.strip()}")
@@ -116,30 +136,35 @@ class LocalGitCommands:
         """/git-clean - Clean merged branches"""
         print(f"🧹 Cleaning branches in {self.repo_name}...")
         
-        # Get default branch
+        # Get default branch (parse the symbolic-ref in Python, no shell pipe)
         success, default = self.run_command(
-            "git symbolic-ref refs/remotes/origin/HEAD | sed 's@^refs/remotes/origin/@@'"
+            ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]
         )
-        default = default.strip() or "main"
-        
+        default = default.strip()
+        prefix = "refs/remotes/origin/"
+        if default.startswith(prefix):
+            default = default[len(prefix):]
+        default = default or "main"
+
         # Checkout default branch
-        self.run_command(f"git checkout {default}")
-        
-        # Delete merged branches
-        cmd = f"git branch --merged | grep -v '{default}' | grep -v '\\*'"
-        success, branches = self.run_command(cmd)
-        
+        self.run_command(["git", "checkout", default])
+
+        # Delete merged branches. List via git, filter in Python, delete via
+        # argv -> branch names are never interpolated into a shell command.
+        success, branches = self.run_command(["git", "branch", "--merged"])
+
         deleted = []
         if success and branches.strip():
-            for branch in branches.strip().split('\n'):
-                branch = branch.strip()
-                if branch:
-                    del_success, _ = self.run_command(f"git branch -d {branch}")
-                    if del_success:
-                        deleted.append(branch)
-        
+            for raw in branches.strip().split('\n'):
+                branch = raw.replace('*', '').strip()
+                if not branch or branch == default:
+                    continue
+                del_success, _ = self.run_command(["git", "branch", "-d", branch])
+                if del_success:
+                    deleted.append(branch)
+
         # Prune remotes
-        self.run_command("git remote prune origin")
+        self.run_command(["git", "remote", "prune", "origin"])
         
         if deleted:
             print(f"✅ Deleted {len(deleted)} branches: {', '.join(deleted)}")
@@ -154,27 +179,31 @@ class LocalGitCommands:
         print("=" * 40)
         
         # Current branch
-        success, branch = self.run_command("git branch --show-current")
+        success, branch = self.run_command(["git", "branch", "--show-current"])
         print(f"Branch: {branch.strip()}")
-        
+
         # Check for changes
-        success, status = self.run_command("git status --short")
+        success, status = self.run_command(["git", "status", "--short"])
         if status.strip():
             print("\nChanges:")
             print(status)
         else:
             print("Status: ✨ Clean")
         
-        # Ahead/behind
+        # Ahead/behind (only meaningful when an upstream exists). Split on any
+        # whitespace (output is tab- or space-separated across git configs) and
+        # guard against unexpected shapes.
         success, ab = self.run_command(
-            "git rev-list --left-right --count @{u}...HEAD 2>/dev/null"
+            ["git", "rev-list", "--left-right", "--count", "@{u}...HEAD"]
         )
         if success and ab.strip():
-            behind, ahead = ab.strip().split('\t')
-            if int(behind) > 0:
-                print(f"⬇️ Behind by {behind} commits")
-            if int(ahead) > 0:
-                print(f"⬆️ Ahead by {ahead} commits")
+            parts = ab.strip().split()
+            if len(parts) == 2:
+                behind, ahead = parts
+                if int(behind) > 0:
+                    print(f"⬇️ Behind by {behind} commits")
+                if int(ahead) > 0:
+                    print(f"⬆️ Ahead by {ahead} commits")
         
         print("=" * 40)
         return True

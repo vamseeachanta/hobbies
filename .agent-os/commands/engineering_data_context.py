@@ -290,7 +290,7 @@ class EngineeringDataContextGenerator:
     
     def _generate_folder_hash(self, folder_path: Path) -> str:
         """Generate hash for folder contents."""
-        hasher = hashlib.md5()
+        hasher = hashlib.sha256()
         
         for file in sorted(folder_path.rglob('*')):
             if file.is_file():
@@ -302,7 +302,7 @@ class EngineeringDataContextGenerator:
     
     def _generate_file_hash(self, file_path: Path) -> str:
         """Generate hash for file contents."""
-        hasher = hashlib.md5()
+        hasher = hashlib.sha256()
         
         # For large files, hash only first and last chunks
         if file_path.stat().st_size > 10 * 1024 * 1024:  # 10MB
@@ -491,7 +491,7 @@ class EngineeringDataContextGenerator:
                 queries = self._generate_research_queries(context)
                 
                 for query in queries[:2]:  # Limit queries per context
-                    query_hash = hashlib.md5(query.encode()).hexdigest()
+                    query_hash = hashlib.sha256(query.encode()).hexdigest()
                     
                     if query_hash not in research_cache:
                         future = executor.submit(self._web_research, query)

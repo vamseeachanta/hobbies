@@ -3,7 +3,7 @@
 # AI Agent Orchestrator
 # Intelligent agent selection and task delegation based on work type
 
-set -e
+set -euo pipefail
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -12,7 +12,12 @@ RED='\033[0;31m'
 PURPLE='\033[0;35m'
 NC='\033[0m'
 
-WORKSPACE_ROOT="/mnt/github/workspace-hub"
+# Resolve the workspace root from WORKSPACE_HUB_ROOT, else from this script's
+# location (modules/automation/<script> -> repo root is two levels up), with a
+# final fallback to the legacy absolute path. Avoids silently exiting on hosts
+# that do not have /mnt/github/workspace-hub.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="${WORKSPACE_HUB_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 REGISTRY_FILE="$WORKSPACE_ROOT/modules/config/ai-agents-registry.json"
 
 # Usage function
